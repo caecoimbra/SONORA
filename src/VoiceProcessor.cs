@@ -60,11 +60,13 @@ namespace Sonora
     /// Mono vocal channel strip. The pitch corrector resamples the actual input with two
     /// overlapping, Hann-windowed variable-delay grains. It is monophonic and changes
     /// formants; it is not a replacement for a studio formant-preserving pitch editor.
-    /// LatencySamples reports the upper bound of the pitch delay, not measured device RTT.
+    /// LatencySamples reports the current upper bound of the pitch delay, not measured
+    /// device RTT. Grains span two fundamental periods, so bass notes need more delay.
     /// </summary>
     public sealed class VoiceProcessor
     {
         private readonly int sampleRate, decimation, pitchWindow, pitchMinDelay;
+        private const int AnalysisHop = 64, AnalysisComparison = 128;
         private volatile DspSettings settings = new DspSettings();
         private DspSettings configured;
         private readonly Biquad highPass = new Biquad(), low = new Biquad();
@@ -88,7 +90,7 @@ namespace Sonora
         public double InputPeak { get; private set; }
         public double OutputPeak { get; private set; }
         public double CompressionReductionDb { get; private set; }
-        public int LatencySamples { get { return settings.AutoTuneEnabled && settings.TuneAmount > 0 ? pitchWindow + pitchMinDelay : 0; } }
+        public int LatencySamples { get { return settings.AutoTuneEnabled && settings.TuneAmount > 0 ? (int)Math.Ceiling(grainSpan) + pitchMinDelay : 0; } }
 
         public DspSettings Settings
         {
@@ -102,10 +104,12 @@ namespace Sonora
                 throw new ArgumentOutOfRangeException("sampleRate", "Use 16000 a 192000 Hz.");
             this.sampleRate = sampleRate;
             decimation = Math.Max(1, (int)Math.Round(sampleRate / 12000.0));
-            pitchWindow = Math.Max(512, (int)Math.Round(sampleRate * 0.024));
-            pitchMinDelay = Math.Max(16, sampleRate / 2000);
+            // Keep two complete periods even at the 70 Hz detector floor. The old
+            // fixed 512-sample floor silently added 32 ms at headset sample rates.
+            pitchWindow = (int)Math.Ceiling(sampleRate * 2.0 / 70);
+            pitchMinDelay = Math.Max(4, sampleRate / 4000);
             pitchBuffer = new float[pitchWindow + pitchMinDelay + 8];
-            grainSpan = targetGrainSpan = pitchWindow;
+            grainSpan = targetGrainSpan = sampleRate * 0.012;
             delayBuffer = new float[sampleRate + 4];
             room = new Comb[] { new Comb(sampleRate, 0.0297), new Comb(sampleRate, 0.0371),
                 new Comb(sampleRate, 0.0411), new Comb(sampleRate, 0.0437) };
@@ -167,7 +171,7 @@ namespace Sonora
                     detectorWrite = (detectorWrite + 1) & 511;
                     detectorCount = Math.Min(512, detectorCount + 1);
                     decimateCount = 0; decimateSum = 0;
-                    if (++analyzeCount >= 96)
+                    if (++analyzeCount >= AnalysisHop)
                     {
                         analyzeCount = 0;
                         AnalyzePitch(s);
@@ -248,9 +252,14 @@ namespace Sonora
         {
             double detectorRate = (double)sampleRate / decimation;
             int minLag = Math.Max(2, (int)(detectorRate / 1000));
-            int maxLag = Math.Min(230, (int)(detectorRate / 70));
-            const int comparison = 256;
-            if (detectorCount < comparison + maxLag) return;
+            // Keep a neighbor beyond the lowest supported period for parabolic
+            // interpolation; truncating the lag biased bass notes at exactly70Hz.
+            int maxLag = Math.Min(230, (int)Math.Ceiling(detectorRate / 70) + 1);
+            const int comparison = AnalysisComparison;
+            // Begin high-note detection as soon as its period is available instead
+            // of waiting for enough history to identify the lowest possible bass.
+            if (detectorCount < comparison + minLag + 2) return;
+            maxLag = Math.Min(maxLag, detectorCount - comparison - 1);
             double energy = 0;
             for (int j = 0; j < comparison; j++)
             {
@@ -303,19 +312,18 @@ namespace Sonora
             Cents = (midi - target) * 100;
             targetRatio = s.AutoTuneEnabled ? Math.Pow(2, (target - midi) * s.TuneAmount / 12) : 1;
             targetRatio = Math.Max(0.75, Math.Min(1.34, targetRatio));
-            // A whole, even number of detected periods aligns the two grains. This
-            // reduces combing and sidebands for sustained vowels without enlarging
-            // the maximum delay. Smooth span changes avoid discontinuous read jumps.
+            // Two periods are enough for phase-aligned taps, including low voices.
+            // Longer integer multiples give no benefit for a stable fundamental
+            // but used to add 12-32 ms of delay. Smooth changes keep reads continuous.
             double inputPeriod = sampleRate / hz;
-            int periods = 2 * (int)Math.Floor(pitchWindow / (2 * inputPeriod));
-            targetGrainSpan = periods >= 2 ? periods * inputPeriod : pitchWindow;
+            targetGrainSpan = Math.Min(pitchWindow, 2 * inputPeriod);
             unvoicedSamples = 0;
         }
 
         private void NoPitch()
         {
             Confidence = 0;
-            unvoicedSamples += 96 * decimation;
+            unvoicedSamples += AnalysisHop * decimation;
             // Release quickly on consonants; do not transpose noise using a stale note.
             targetRatio = 1;
             if (unvoicedSamples > sampleRate / 8)
@@ -355,7 +363,7 @@ namespace Sonora
             pitchWrite = detectorWrite = detectorCount = decimateCount = analyzeCount = delayWrite = 0;
             decimateSum = pitchPhase = tuneMix = gateEnvelope = compressorEnvelope = 0;
             pitchRatio = targetRatio = gateGain = compressorGain = limiterGain = 1;
-            grainSpan = targetGrainSpan = pitchWindow;
+            grainSpan = targetGrainSpan = sampleRate * 0.012;
             InputPeak = OutputPeak = PitchHz = Cents = Confidence = CompressionReductionDb = 0;
             TargetMidiNote = -1; unvoicedSamples = 0;
         }

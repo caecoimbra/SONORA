@@ -60,6 +60,92 @@ internal static class DspTests
         }
         return frequency;
     }
+
+    private static double ToneProjection(float[] a, int start, int count, int sr, double hz)
+    {
+        double real = 0, imag = 0;
+        for (int i = 0; i < count; i++)
+        {
+            double x = a[start + i];
+            real += x * Math.Cos(2 * Math.PI * hz * i / sr);
+            imag += x * Math.Sin(2 * Math.PI * hz * i / sr);
+        }
+        return 2 * Math.Sqrt(real * real + imag * imag) / count;
+    }
+
+    private static void Live16kChecks()
+    {
+        const int rate = 16000;
+        foreach (double hz in new double[] { 70, 78.5, 108, 215, 430 })
+        {
+            DspSettings s = Clean(); s.AutoTuneEnabled = true; s.RetuneMs = 5;
+            VoiceProcessor dsp = new VoiceProcessor(rate); dsp.Settings = s;
+            float[] x = Tone(rate, hz, 2, 0.12);
+            for (int i = 0; i < x.Length; i++)
+                x[i] += (float)(0.18 * Math.Sin(2 * Math.PI * hz * 2 * i / rate) + 0.06 * Math.Sin(2 * Math.PI * hz * 3 * i / rate));
+            float[] y = new float[x.Length], a = new float[16], b = new float[16];
+            double first = -1;
+            for (int n = 0; n < x.Length; n += a.Length)
+            {
+                Array.Copy(x, n, a, 0, a.Length); dsp.Process(a, b, a.Length); Array.Copy(b, 0, y, n, b.Length);
+                if (first < 0 && Math.Abs(dsp.PitchHz - hz) < 1) first = (n + a.Length) * 1000.0 / rate;
+            }
+            int note = VoiceProcessor.NearestAllowed(69 + 12 * Math.Log(hz / 440, 2), 0, PitchScale.Chromatic);
+            double target = 440 * Math.Pow(2, (note - 69) / 12.0);
+            double corrected = DominantFrequency(y, rate, target - 2, target + 2);
+            double fundamental = ToneProjection(y, rate, rate, rate, target);
+            double second = ToneProjection(y, rate, rate, rate, target * 2);
+            Console.WriteLine("16k: {0:F1} Hz => {1:F2} Hz; target {2:F2}; first note {3:F1} ms; DSP delay bound {4:F2} ms; H2/H1 {5:F2}",
+                hz, corrected, target, first, dsp.LatencySamples * 1000.0 / rate, second / fundamental);
+            Assert(Math.Abs(corrected - target) < 1, "16k correction for harmonic-rich " + hz);
+            Assert(first > 0 && first <= 45, "16k note acquisition " + hz);
+            Assert(second / fundamental > 0.9 && second / fundamental < 2.1, "Preserve sustained harmonic balance at 16k " + hz);
+            Assert(dsp.LatencySamples * 1000.0 / rate < 29.1, "Adaptive pitch window retains bass below 29.1 ms at16k");
+            if (hz >= 200) Assert(dsp.LatencySamples * 1000.0 / rate < 10, "Short live-vocal window above200Hz at16k");
+        }
+        VoiceProcessor impulseDsp = new VoiceProcessor(rate);
+        DspSettings impulseSettings = Clean(); impulseSettings.AutoTuneEnabled = true; impulseDsp.Settings = impulseSettings;
+        Render(impulseDsp, new float[rate / 4], 16);
+        float[] impulse = new float[rate / 10]; impulse[0] = 0.1f;
+        float[] response = Render(impulseDsp, impulse, 16);
+        int peak = 0;
+        for (int i = 1; i < response.Length; i++) if (Math.Abs(response[i]) > Math.Abs(response[peak])) peak = i;
+        Console.WriteLine("16k: isolated pulse delay after silence = {0:F2} ms (not device round trip)", peak * 1000.0 / rate);
+        Assert(response[peak] > 0.04, "Autotune passes an isolated transient");
+        Assert(peak * 1000.0 / rate < 7, "Unvoiced transient delay remains under7ms at16k");
+
+        CheckNoteChange16k(108, 215, 220);
+        CheckNoteChange16k(215, 78.5, 77.7817459);
+    }
+
+    private static void CheckNoteChange16k(double fromHz, double toHz, double expectedHz)
+    {
+        const int rate = 16000;
+        VoiceProcessor changeDsp = new VoiceProcessor(rate);
+        DspSettings changeSettings = Clean(); changeSettings.AutoTuneEnabled = true; changeSettings.RetuneMs = 5; changeDsp.Settings = changeSettings;
+        float[] changedInput = new float[rate * 2], changedOutput = new float[rate * 2];
+        double phase = 0;
+        for (int i = 0; i < changedInput.Length; i++)
+        {
+            double hz = i < rate / 2 ? fromHz : toHz;
+            changedInput[i] = (float)(0.12 * Math.Sin(phase) + 0.18 * Math.Sin(phase * 2) + 0.06 * Math.Sin(phase * 3));
+            phase += 2 * Math.PI * hz / rate;
+        }
+        float[] ca = new float[16], cb = new float[16]; double reacquire = -1;
+        for (int n = 0; n < changedInput.Length; n += 16)
+        {
+            Array.Copy(changedInput, n, ca, 0, 16); changeDsp.Process(ca, cb, 16); Array.Copy(cb, 0, changedOutput, n, 16);
+            if (n >= rate / 2 && reacquire < 0 && Math.Abs(changeDsp.PitchHz - toHz) < 1)
+                reacquire = (n + 16 - rate / 2) * 1000.0 / rate;
+        }
+        double finalFrequency = DominantFrequency(changedOutput, rate, expectedHz - 3, expectedHz + 3);
+        double jump = 0;
+        for (int i = rate / 2; i < rate / 2 + rate / 4; i++) jump = Math.Max(jump, Math.Abs(changedOutput[i] - changedOutput[i - 1]));
+        Console.WriteLine("16k: {0:F1}->{1:F1} Hz transition, reacquire {2:F1} ms; settled output {3:F2} Hz; max adjacent jump {4:F4}", fromHz, toHz, reacquire, finalFrequency, jump);
+        Assert(reacquire > 0 && reacquire <= 40, "Track note transition at16k");
+        Assert(Math.Abs(finalFrequency - expectedHz) < 1, "Tune settles after note transition at16k");
+        Assert(jump < 0.12, "No large discontinuity at a voiced octave transition");
+    }
     public static int Main()
     {
         try
@@ -162,6 +248,7 @@ internal static class DspTests
                 Render(dsp, Tone(rate, 220, 0.3, 0.2), 256);
                 Assert(Math.Abs(dsp.PitchHz - 220) < 1.5, "Pitch detector at sample rate " + rate);
             }
+            Live16kChecks();
             Stopwatch clock = Stopwatch.StartNew();
             dsp = new VoiceProcessor(sr); s = new DspSettings(); s.AutoTuneEnabled = true; s.ReverbMix = 0.3; s.DelayMix = 0.2; dsp.Settings = s;
             Render(dsp, Tone(sr, 220, 5, 0.2), 256); clock.Stop();
