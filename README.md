@@ -4,8 +4,8 @@ Estúdio de voz para Windows: monitoração processada, correção de afinação
 
 ## Primeira tomada
 
-1. Conecte um fone **com fio**. Selecione o microfone, o canal correto (1 ou 2) e a saída de fones.
-2. Comece com WASAPI compartilhado e buffer de 20 ms. Ligue o áudio; depois habilite a monitoração com volume baixo.
+1. Conecte os fones. Em **Áudio**, confira o microfone, o canal de entrada e a saída. No G325, selecione as entradas e saídas LIGHTSPEED.
+2. Clique em **Cantar com afinação**. Comece em escala cromática se o tom da música ainda for desconhecido. O volume do retorno é independente do volume gravado.
 3. Ajuste o ganho no microfone/interface. Deixe os picos da voz aproximadamente entre −18 e −6 dBFS, evitando vermelho. Ganho digital não recupera uma entrada já distorcida.
 4. Escolha um preset e, para correção de afinação, habilite o afinador e selecione o **tom e a escala da música**. Cromática aceita as 12 notas. Para efeito marcado, aumente a força e reduza o tempo de correção; para voz natural, use correção mais lenta e moderada.
 5. Clique em gravar. Ao parar, são finalizados dois WAV mono PCM de **24 bits**, na taxa nativa do microfone: `_DRY.wav` (entrada original, antes do ganho digital e dos efeitos) e `_FX.wav` (voz processada). A pasta é escolhida na interface. Desligar a monitoração não interrompe nem silencia a gravação.
@@ -14,11 +14,11 @@ Grave alguns segundos de silêncio ao final para preservar a cauda do reverb/del
 
 ## Evitar voz duplicada e reduzir atraso
 
-O SONORA envia somente o caminho processado à saída. Para ouvir apenas esse retorno, desative **Direct Monitor** na interface de áudio e **“Escutar este dispositivo”** nas propriedades do microfone no Windows. O aplicativo não consegue desligar o retorno físico da interface. Voz conduzida pelos ossos também continua audível naturalmente.
+O SONORA envia somente o caminho processado à saída. Se ainda ouvir uma segunda voz seca ao silenciar o retorno do aplicativo, desative **Escutar este dispositivo** nas propriedades do microfone no Windows. Na interface de áudio, desligue **Direct Monitor**. No headset Logitech G325, o controle equivalente é **Sidetone** no G HUB. [Manual do G325](https://www.logitech.com/content/dam/support/g-audio/g325/g325-lightspeed-setup-guide-amr.pdf#page=23)
 
-Use entrada e saída na mesma interface quando possível. Teste 10 ms; se houver estalos ou interrupções, volte para 20 ou 40 ms. A saída exclusiva pode reduzir etapas de mistura, mas depende do dispositivo e impede outros aplicativos de usarem essa saída enquanto estiver ativa. Se falhar, use compartilhado. A captura usa WASAPI compartilhado no formato nativo do microfone; não há driver ASIO embutido.
+Use entrada e saída na mesma interface quando possível. A saída WASAPI exclusiva pode reduzir o atraso e ocupa a saída durante a sessão. Para ouvir acompanhamento de outro aplicativo na mesma saída, escolha o modo compartilhado. Se o driver recusar a inicialização em exclusivo, o SONORA tenta compartilhado e informa a troca. Aumente o buffer se ouvir estalos ou se o contador de interrupções continuar crescendo.
 
-O painel mostra pacote de captura observado, buffer de saída **solicitado**, fila de monitoração e atraso máximo do DSP. Esses valores são diagnósticos, **não uma medição do atraso completo entre microfone e fone**. Driver, conversores, Windows e fones Bluetooth acrescentam atraso. A correção de afinação acrescenta até cerca de 25 ms de DSP em 44,1/48 kHz; desabilitá-la remove esse atraso adicional. Não é possível prometer latência zero.
+O driver pode negociar um buffer diferente do solicitado. A fila de monitoração, os pacotes de captura e a janela de afinação são partes do percurso do sinal. A janela se adapta à nota cantada e tende a ser menor para notas agudas. Medir o atraso físico completo exige um ensaio de loopback entre a saída e a entrada.
 
 ## Processamento
 
