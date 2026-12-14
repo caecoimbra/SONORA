@@ -4,6 +4,7 @@ using System.Collections.Concurrent;
 using System.Diagnostics;
 using System.IO;
 using System.Threading;
+using System.Reflection;
 using NAudio.CoreAudioApi;
 using NAudio.Wave;
 using NAudio.Wave.SampleProviders;
@@ -27,11 +28,14 @@ namespace Sonora
         MonitorQueue monitorQueue;
         SessionRecorder recorder;
         readonly object recordingLock = new object();
+        readonly object lifecycleLock = new object();
+        WaveFormat captureFormat;
         volatile DspSettings settings = new DspSettings();
         DspSettings appliedSettings;
         float[] input = new float[16384], processed = new float[16384];
         int inputChannel;
         volatile bool stopping;
+        int failureScheduled;
         public event Action<string> Error;
         public bool IsRunning { get; private set; }
         public bool Monitoring { get; set; }
@@ -43,6 +47,13 @@ namespace Sonora
         public int RequestedLatencyMs { get; private set; }
         public double CaptureBufferMs { get; private set; }
         public double PlaybackBufferMs { get; private set; }
+        // Negotiated buffers are driver allocations, not an end-to-end latency measurement.
+        // NAudio 1.10 keeps the active clients private; diagnostics are best-effort and -1 means unknown.
+        public double NegotiatedPlaybackBufferMs { get; private set; }
+        public double CaptureAllocatedBufferMs { get; private set; }
+        public double OutputStreamLatencyMs { get; private set; }
+        public bool OutputExclusive { get; private set; }
+        public string StartupNotice { get; private set; }
         public int QueueSamples { get { return monitorQueue == null ? 0 : monitorQueue.Count; } }
         public int Dropouts { get { return monitorQueue == null ? 0 : monitorQueue.Dropouts; } }
         public double ProcessingMs { get; private set; }
@@ -76,16 +87,22 @@ namespace Sonora
 
         public void Start(string inputId, string outputId, int requestedLatencyMs, bool exclusive, int channel)
         {
+            lock (lifecycleLock)
+            {
             if (IsRunning) return;
             stopping = false;
+            failureScheduled = 0;
+            StartupNotice = null;
+            NegotiatedPlaybackBufferMs = CaptureAllocatedBufferMs = OutputStreamLatencyMs = -1;
             try
             {
-                RequestedLatencyMs = Math.Max(5, Math.Min(100, requestedLatencyMs));
+                RequestedLatencyMs = Math.Max(3, Math.Min(100, requestedLatencyMs));
                 enumerator = new MMDeviceEnumerator();
                 inputDevice = enumerator.GetDevice(inputId);
                 outputDevice = enumerator.GetDevice(outputId);
                 capture = new WasapiCapture(inputDevice, true, RequestedLatencyMs);
                 var format = capture.WaveFormat;
+                captureFormat = format;
                 SampleRate = format.SampleRate;
                 CaptureChannels = format.Channels;
                 if (channel < 0 || channel >= CaptureChannels)
@@ -94,14 +111,27 @@ namespace Sonora
                 Processor = new VoiceProcessor(SampleRate);
                 appliedSettings = null;
                 monitorQueue = new MonitorQueue(this, SampleRate, RequestedLatencyMs);
-                var outFormat = outputDevice.AudioClient.MixFormat;
+                WaveFormat outFormat;
+                using (var client = outputDevice.AudioClient) outFormat = client.MixFormat;
                 ISampleProvider provider = monitorQueue;
                 if (outFormat.SampleRate != SampleRate)
                     provider = new WdlResamplingSampleProvider(provider, outFormat.SampleRate);
-                playback = new WasapiOut(outputDevice, exclusive ? AudioClientShareMode.Exclusive : AudioClientShareMode.Shared,
-                    true, RequestedLatencyMs);
-                playback.Init(new OutputAdapter(provider, outFormat));
+                OutputExclusive = exclusive;
+                try { InitializePlayback(provider, outFormat, exclusive); }
+                catch (Exception exclusiveError)
+                {
+                    if (!exclusive) throw;
+                    // Exclusive support varies by device/driver. Keep the session usable,
+                    // but expose the actual mode instead of silently claiming exclusive audio.
+                    if (playback != null) { playback.Dispose(); playback = null; }
+                    OutputExclusive = false;
+                    InitializePlayback(provider, outFormat, false);
+                    StartupNotice = "Saída exclusiva indisponível; usando WASAPI compartilhado. " + exclusiveError.Message;
+                }
                 PlaybackBufferMs = RequestedLatencyMs;
+                ReadPlaybackDiagnostics();
+                if (NegotiatedPlaybackBufferMs > 0)
+                    monitorQueue.SetPlaybackBufferFrames((int)Math.Ceiling(NegotiatedPlaybackBufferMs * SampleRate / 1000));
                 CaptureBufferMs = 0;
                 capture.DataAvailable += OnData;
                 capture.RecordingStopped += OnCaptureStopped;
@@ -109,21 +139,63 @@ namespace Sonora
                 IsRunning = true;
                 playback.Play();
                 capture.StartRecording();
+                ReadCaptureDiagnostics();
             }
             catch
             {
                 Stop();
                 throw;
             }
+            }
+        }
+
+        void InitializePlayback(ISampleProvider provider, WaveFormat format, bool exclusive)
+        {
+            playback = new WasapiOut(outputDevice, exclusive ? AudioClientShareMode.Exclusive : AudioClientShareMode.Shared,
+                true, RequestedLatencyMs);
+            playback.Init(new OutputAdapter(provider, format));
+        }
+        static AudioClient ActiveClient(object owner)
+        {
+            var field = owner.GetType().GetField("audioClient", BindingFlags.Instance | BindingFlags.NonPublic);
+            return field == null ? null : field.GetValue(owner) as AudioClient;
+        }
+        void ReadPlaybackDiagnostics()
+        {
+            try
+            {
+                var client = ActiveClient(playback);
+                if (client == null) return;
+                NegotiatedPlaybackBufferMs = client.BufferSize * 1000.0 / playback.OutputWaveFormat.SampleRate;
+                long streamLatency = client.StreamLatency;
+                if (streamLatency > 0) OutputStreamLatencyMs = streamLatency / 10000.0;
+            }
+            catch { /* Older drivers can omit diagnostics; audio still works. */ }
+        }
+        void ReadCaptureDiagnostics()
+        {
+            try
+            {
+                var client = ActiveClient(capture);
+                if (client != null) CaptureAllocatedBufferMs = client.BufferSize * 1000.0 / SampleRate;
+            }
+            catch { }
         }
 
         void OnCaptureStopped(object sender, StoppedEventArgs e)
         {
-            if (!stopping) ReportError(e.Exception == null ? "A captura foi interrompida. Reinicie o áudio." : "Captura: " + e.Exception.Message);
+            if (!stopping && Object.ReferenceEquals(sender, capture)) FailStream(e.Exception == null ? "A captura foi interrompida. Reinicie o áudio." : "Captura: " + e.Exception.Message);
         }
         void OnPlaybackStopped(object sender, StoppedEventArgs e)
         {
-            if (!stopping) ReportError(e.Exception == null ? "A saída foi interrompida. Reinicie o áudio." : "Saída: " + e.Exception.Message);
+            if (!stopping && Object.ReferenceEquals(sender, playback)) FailStream(e.Exception == null ? "A saída foi interrompida. Reinicie o áudio." : "Saída: " + e.Exception.Message);
+        }
+        void FailStream(string message)
+        {
+            if (Interlocked.CompareExchange(ref failureScheduled, 1, 0) != 0) return;
+            stopping = true;
+            // WASAPI Dispose joins its worker. Never call it from that worker's audio callback.
+            ThreadPool.QueueUserWorkItem(delegate { Stop(); ReportError(message); });
         }
         void ReportError(string message)
         {
@@ -137,8 +209,9 @@ namespace Sonora
             try
             {
                 var clock = Stopwatch.StartNew();
-                var format = capture.WaveFormat;
+                var format = captureFormat;
                 int frames = args.BytesRecorded / format.BlockAlign;
+                if (frames == 0) return;
                 if (frames > input.Length) { input = new float[frames]; processed = new float[frames]; }
                 AudioConvert.DecodeChannel(args.Buffer, frames, format, inputChannel, input);
                 CaptureBufferMs = frames * 1000.0 / SampleRate;
@@ -160,7 +233,8 @@ namespace Sonora
                         ThreadPool.QueueUserWorkItem(delegate
                         {
                             failed.Dispose();
-                            lastFrames = failed.Frames;
+                            lock (recordingLock)
+                                if (recorder == null && LastRecording == failed.WetPath) lastFrames = failed.Frames;
                             ReportError(failed.Failure == null
                                 ? "Gravação interrompida: o disco não acompanhou a captura. O trecho válido foi salvo."
                                 : "Gravação interrompida: " + failed.Failure.Message);
@@ -171,8 +245,7 @@ namespace Sonora
             }
             catch (Exception e)
             {
-                stopping = true;
-                ThreadPool.QueueUserWorkItem(delegate { ReportError("Processamento interrompido: " + e.Message); });
+                FailStream("Processamento interrompido: " + e.Message);
             }
         }
 
@@ -202,6 +275,8 @@ namespace Sonora
 
         public void Stop()
         {
+            lock (lifecycleLock)
+            {
             stopping = true;
             IsRunning = false;
             if (capture != null)
@@ -209,18 +284,21 @@ namespace Sonora
                 capture.DataAvailable -= OnData;
                 capture.RecordingStopped -= OnCaptureStopped;
                 try { capture.StopRecording(); } catch { }
-                capture.Dispose(); capture = null;
+                try { capture.Dispose(); } catch { }
+                capture = null;
             }
             if (playback != null)
             {
                 playback.PlaybackStopped -= OnPlaybackStopped;
                 try { playback.Stop(); } catch { }
-                playback.Dispose(); playback = null;
+                try { playback.Dispose(); } catch { }
+                playback = null;
             }
             StopRecording();
             if (inputDevice != null) { inputDevice.Dispose(); inputDevice = null; }
             if (outputDevice != null) { outputDevice.Dispose(); outputDevice = null; }
             if (enumerator != null) { enumerator.Dispose(); enumerator = null; }
+            }
         }
         public void Dispose() { Stop(); }
     }
@@ -229,7 +307,10 @@ namespace Sonora
     {
         readonly AudioEngine engine;
         readonly float[] ring;
-        readonly int target, maximum;
+        int target, maximum, reserve;
+        readonly int sampleRate;
+        readonly float smoothing;
+        float currentVolume;
         readonly object sync = new object();
         int read, write, count;
         bool primed;
@@ -239,19 +320,32 @@ namespace Sonora
         public MonitorQueue(AudioEngine engine, int rate, int latencyMs)
         {
             this.engine = engine;
+            sampleRate = rate;
             ring = new float[rate * 2];
-            target = rate * Math.Max(10, latencyMs) / 1000;
-            maximum = Math.Max(target * 4, rate / 20);
+            smoothing = (float)(1 - Math.Exp(-1.0 / (rate * 0.003)));
+            SetPlaybackBufferFrames(rate * Math.Max(3, latencyMs) / 1000);
             WaveFormat = WaveFormat.CreateIeeeFloatWaveFormat(rate, 1);
+        }
+        public void SetPlaybackBufferFrames(int frames)
+        {
+            lock (sync)
+            {
+                // One render buffer is sufficient to begin. The old fixed requested
+                // duration could add unnecessary delay when a driver chose a smaller buffer.
+                target = Math.Max(1, Math.Min(ring.Length / 4, frames));
+                maximum = Math.Min(ring.Length, Math.Max(target * 2, sampleRate / 50));
+                reserve = 0;
+            }
         }
         public void Write(float[] samples, int frames)
         {
             lock (sync)
             {
-                if (count + frames > maximum)
+                if (count + frames > Math.Max(maximum, frames + reserve))
                 {
-                    int discard = Math.Min(count, Math.Max(0, count + frames - target));
+                    int discard = Math.Min(count, Math.Max(0, count + frames - Math.Max(target + reserve, frames)));
                     read = (read + discard) % ring.Length; count -= discard; Dropouts++;
+                    currentVolume = 0; // Fade into the new position instead of a hard splice.
                 }
                 for (int i = 0; i < frames; i++)
                 {
@@ -266,21 +360,25 @@ namespace Sonora
             {
                 if (!primed)
                 {
-                    if (count < Math.Max(target, requested)) { Array.Clear(buffer, offset, requested); return requested; }
+                    if (count < Math.Max(target, requested) + reserve) { Array.Clear(buffer, offset, requested); return requested; }
                     primed = true;
                 }
                 int available = Math.Min(requested, count);
                 float volume = engine.Monitoring ? Math.Max(0, Math.Min(1, engine.MonitorLevel)) : 0;
                 for (int i = 0; i < available; i++)
                 {
-                    buffer[offset + i] = ring[read] * volume;
+                    currentVolume += (volume - currentVolume) * smoothing;
+                    buffer[offset + i] = ring[read] * currentVolume;
                     read = (read + 1) % ring.Length;
                 }
                 count -= available;
                 if (available < requested)
                 {
                     Array.Clear(buffer, offset + available, requested - available);
-                    Dropouts++; primed = false;
+                    Dropouts++; primed = false; currentVolume = 0;
+                    // Add only a small safety reserve after a real underrun. Cap it
+                    // at one render buffer so repeated glitches never accumulate latency.
+                    reserve = Math.Min(target, reserve + Math.Max(sampleRate / 1000, requested / 4));
                 }
                 return requested;
             }
@@ -328,7 +426,8 @@ namespace Sonora
         {
             int frames = count / WaveFormat.BlockAlign;
             if (frames > mono.Length) mono = new float[frames];
-            source.Read(mono, 0, frames);
+            int received = source.Read(mono, 0, frames);
+            if (received < frames) Array.Clear(mono, Math.Max(0, received), frames - Math.Max(0, received));
             int size = WaveFormat.BitsPerSample / 8, pos = offset;
             for (int i = 0; i < frames; i++)
             {

@@ -82,7 +82,27 @@ internal static class EngineTests
                 Near(output[0], 0, 0); Near(signal[0], 0.4f, 0);
                 engine.Monitoring = true; engine.MonitorLevel = 0.5f;
                 queue.Write(signal, signal.Length); queue.Read(output, 0, output.Length);
-                Near(output[0], 0.2f, 0.000001f);
+                Check(output[0] > 0 && output[0] < 0.02f, "monitor enabled with a discontinuity");
+                Near(output[output.Length - 1], 0.2f, 0.008f);
+            }
+        });
+        Test("Negotiated short render buffer does not force an extra 10 ms", delegate {
+            using (var engine = new AudioEngine())
+            {
+                engine.Monitoring = true; engine.MonitorLevel = 1;
+                var queue = new MonitorQueue(engine, 48000, 10);
+                queue.SetPlaybackBufferFrames(128);
+                float[] signal = new float[128], output = new float[128];
+                for (int i = 0; i < signal.Length; i++) signal[i] = 0.5f;
+                queue.Write(signal, signal.Length); queue.Read(output, 0, output.Length);
+                Check(output[127] > 0, "short negotiated buffer waited for requested 10 ms");
+                Check(queue.Count == 0, "unnecessary queue reserve before any glitch");
+                queue.Read(output, 0, output.Length);
+                Check(queue.Dropouts == 1, "real underrun not reported");
+                queue.Write(signal, signal.Length); queue.Read(output, 0, output.Length);
+                Check(output[127] == 0 && queue.Count == 128, "underrun did not add bounded safety reserve");
+                queue.Write(signal, signal.Length); queue.Read(output, 0, output.Length);
+                Check(output[127] > 0 && queue.Count <= 128, "queue failed to resume after priming");
             }
         });
         Test("Monitor queue bounds drift and reports underflow", delegate {
@@ -111,6 +131,13 @@ internal static class EngineTests
             ValidateWav(stem + "_DRY.wav", 19200, 0.25f);
             ValidateWav(stem + "_FX.wav", 19200, -0.5f);
         });
+        Test("Odd-length PCM24 recording has RIFF padding", delegate {
+            string folder = Path.Combine("tests", "output", "odd-" + DateTime.UtcNow.ToString("yyyyMMdd-HHmmss-fff"));
+            Directory.CreateDirectory(folder);
+            string path = Path.Combine(folder, "one-sample.wav");
+            using (var writer = new Pcm24Writer(path, 48000)) writer.Write(new float[] { 0.25f }, 1);
+            ValidateWav(path, 1, 0.25f);
+        });
         Test("PCM24 odd-length data has RIFF padding without adding a sample", delegate {
             string path = Path.Combine("tests", "output", "odd-" + Guid.NewGuid().ToString("N") + ".wav");
             Directory.CreateDirectory(Path.GetDirectoryName(path));
@@ -131,7 +158,7 @@ internal static class EngineTests
         Check(BitConverter.ToInt16(data, 20) == 1, "not PCM");
         Check(BitConverter.ToInt16(data, 22) == 1, "not mono");
         Check(BitConverter.ToInt32(data, 24) == 48000 && BitConverter.ToInt16(data, 34) == 24, "wrong format");
-        Check(BitConverter.ToUInt32(data, 40) == frames * 3 && data.Length == 44 + frames * 3, "wrong data length");
+        Check(BitConverter.ToUInt32(data, 40) == frames * 3 && data.Length == 44 + frames * 3 + (frames * 3 % 2), "wrong data length or padding");
         float[] decoded = new float[1]; byte[] sample = { data[44], data[45], data[46] };
         AudioConvert.DecodeChannel(sample, 1, new WaveFormat(48000, 24, 1), 0, decoded); Near(decoded[0], firstSample, 0.000001f);
     }
