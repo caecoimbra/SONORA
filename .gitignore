@@ -1,0 +1,9 @@
+vendor/
+dist/
+test-results/
+*.wav
+*.user
+*.suo
+tests/*.exe
+tests/*.dll
+tests/output/
