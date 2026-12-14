@@ -6,6 +6,7 @@ using System.Drawing.Drawing2D;
 using System.Globalization;
 using System.IO;
 using System.Windows.Forms;
+using System.Threading.Tasks;
 
 namespace Sonora
 {
@@ -43,11 +44,12 @@ namespace Sonora
             ForeColor = Ink;
             AutoScaleMode = AutoScaleMode.Dpi;
             DoubleBuffered = true;
-            recordingFolder = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.MyDocuments), "SONORA", "Gravacoes");
+            recordingFolder = LoadRecordingFolder();
             BuildLayout();
             engine.Error += OnAudioError;
             LoadDevices();
-            ApplyPreset("Ao vivo"); if (inputs.Text.Contains("G325") && outputs.Text.Contains("G325")) { driver.SelectedIndex = 1; latency.SelectedIndex = 1; } RefreshRunningState();
+            ApplyPreset("Ao vivo");
+            RefreshRunningState();
             timer.Interval = 60;
             timer.Tick += UpdateStatus;
             timer.Start();
@@ -61,8 +63,8 @@ namespace Sonora
             PlaceField(p, "ENTRADA · MICROFONE", inputs, 56);
             PlaceField(p, "SAÍDA · FONES", outputs, 115);
             TableLayoutPanel options = TwoColumns(); options.Location = new Point(16, 174); options.Height = 59; options.Anchor = AnchorStyles.Top | AnchorStyles.Left | AnchorStyles.Right; options.Width = p.Width - 32;
-            driver = Combo("Modo da saída WASAPI"); driver.Items.AddRange(new object[] { "Saída compartilhada", "Saída exclusiva" }); driver.SelectedIndex = 0;
-            latency = Combo("Buffer solicitado em milissegundos"); latency.Items.AddRange(new object[] { "3 ms", "5 ms", "10 ms", "20 ms", "40 ms" }); latency.SelectedIndex = 2;
+            driver = Combo("Modo da saída WASAPI"); driver.Items.AddRange(new object[] { "Automático · menor atraso", "Compartilhado · outros apps", "Exclusivo · só SONORA" }); driver.SelectedIndex = 0;
+            latency = Combo("Buffer solicitado em milissegundos"); latency.Items.AddRange(new object[] { "Automático · testar estabilidade", "3 ms", "5 ms", "10 ms", "20 ms", "40 ms", "80 ms" }); latency.SelectedIndex = 0;
             options.Controls.Add(Field("DRIVER", driver), 0, 0); options.Controls.Add(Field("BUFFER SOLICITADO", latency), 1, 0); p.Controls.Add(options);
             TableLayoutPanel bottom = TwoColumns(); bottom.Location = new Point(16, 239); bottom.Height = 62; bottom.Width = p.Width - 32; bottom.Anchor = AnchorStyles.Top | AnchorStyles.Left | AnchorStyles.Right;
             channel = Combo("Canal físico do microfone"); channel.Items.AddRange(new object[] { "Canal 1 / mono", "Canal 2" }); channel.SelectedIndex = 0;
@@ -85,21 +87,49 @@ namespace Sonora
             var level = AddSlider("monitor", "Volume dos fones", 0, 100, 35, "%");
             level.Dock = DockStyle.None; level.SetBounds(16,211,p.Width-32,58);
             level.Anchor = AnchorStyles.Top | AnchorStyles.Left | AnchorStyles.Right; p.Controls.Add(level);
-            Label hint = TextLabel("Se ouvir a voz seca junto, confira o sidetone no G HUB e a opção Escutar o dispositivo no Windows.", 8, FontStyle.Regular, Muted);
+            Label hint = TextLabel("Se ouvir a voz seca junto, desative o retorno direto do fone ou da interface e a opção Escutar o dispositivo no Windows.", 8, FontStyle.Regular, Muted);
             hint.Location = new Point(16, 272); hint.Size = new Size(p.Width - 32, 34); hint.Anchor = AnchorStyles.Top | AnchorStyles.Left | AnchorStyles.Right; p.Controls.Add(hint);
             return p;
         }
 
         private Panel BuildRecording()
         {
-            Panel p = CardPanel("Gravação", "WAV • original + processado", 177);
-            recordTime = TextLabel("00:00", 25, FontStyle.Bold, Ink); recordTime.Location = new Point(15, 52); recordTime.Size = new Size(130, 44);
-            session = TextLabel("Pronto para gravar", 9, FontStyle.Regular, Muted); session.Location = new Point(16, 101); session.Size = new Size(p.Width - 32, 24); session.Anchor = AnchorStyles.Top | AnchorStyles.Left | AnchorStyles.Right;
-            folderButton = ActionButton("Abrir gravações", Inset, Ink, 151); folderButton.Location = new Point(16, 132); folderButton.Height = 31;
-            folderButton.Click += delegate { try { Directory.CreateDirectory(recordingFolder); Process.Start("explorer.exe", recordingFolder); } catch (Exception ex) { ShowError(ex.Message); } };
-            Button choose = ActionButton("Pasta…", Inset, Ink, 93); choose.Location = new Point(176, 132); choose.Height = 31;
-            choose.Click += delegate { using (FolderBrowserDialog d = new FolderBrowserDialog()) { d.Description = "Escolha onde salvar as duas faixas WAV"; d.SelectedPath = recordingFolder; if (d.ShowDialog(this) == DialogResult.OK) recordingFolder = d.SelectedPath; } };
-            p.Controls.Add(recordTime); p.Controls.Add(session); p.Controls.Add(folderButton); p.Controls.Add(choose);
+            Panel p = CardPanel("Gravação", "WAV de 24 bits · original e voz com efeitos", 260);
+            recordTime = TextLabel("00:00", 25, FontStyle.Bold, Ink);
+            recordTime.SetBounds(15, 52, 130, 44);
+            session = TextLabel("Pronto para gravar", 9, FontStyle.Regular, Muted);
+            session.SetBounds(16, 100, p.Width - 32, 23);
+            session.Anchor = AnchorStyles.Top | AnchorStyles.Left | AnchorStyles.Right;
+            Label destinationTitle = TextLabel("SALVAR EM", 8, FontStyle.Bold, Muted);
+            destinationTitle.SetBounds(16, 125, 140, 19);
+            recordingDestination = TextLabel(recordingFolder, 9, FontStyle.Regular, Ink);
+            recordingDestination.SetBounds(16, 146, p.Width - 32, 30);
+            recordingDestination.AutoEllipsis = true;
+            recordingDestination.Anchor = AnchorStyles.Top | AnchorStyles.Left | AnchorStyles.Right;
+            folderButton = ActionButton("Abrir pasta", Inset, Ink, 130);
+            chooseRecordingFolder = ActionButton("Escolher pasta…", Inset, Ink, 152);
+            var folderActions = new FlowLayoutPanel
+            {
+                Location = new Point(8, 182), Size = new Size(p.Width - 16, 34),
+                Anchor = AnchorStyles.Top | AnchorStyles.Left | AnchorStyles.Right, WrapContents = false
+            };
+            folderButton.Height = chooseRecordingFolder.Height = 32;
+            folderButton.Click += OpenRecordingFolder;
+            chooseRecordingFolder.Click += ChooseRecordingFolder;
+            folderActions.Controls.Add(folderButton);
+            folderActions.Controls.Add(chooseRecordingFolder);
+            lastTakeButton = ActionButton("Localizar última tomada", Inset, Ink, 225);
+            lastTakeButton.SetBounds(16, 219, 225, 32);
+            lastTakeButton.Enabled = false;
+            lastTakeButton.Click += LocateLastTake;
+            p.Controls.Add(recordTime);
+            p.Controls.Add(session);
+            p.Controls.Add(destinationTitle);
+            p.Controls.Add(recordingDestination);
+            p.Controls.Add(folderActions);
+            p.Controls.Add(lastTakeButton);
+            p.Disposed += delegate { recordingPathTip.Dispose(); };
+            RefreshRecordingLocation();
             return p;
         }
 
@@ -170,7 +200,7 @@ namespace Sonora
 
         private void LoadDevices()
         {
-            if (engine.IsRunning) { info.Text = "Desative o áudio antes de atualizar os dispositivos."; return; }
+            if (engine.IsRunning || audioStarting) { info.Text = "Encerre o áudio antes de atualizar os dispositivos."; return; }
             try
             {
                 string oldInput = inputs.SelectedItem == null ? null : ((AudioDevice)inputs.SelectedItem).Id;
@@ -190,49 +220,43 @@ namespace Sonora
             if (combo.Items.Count > 0) combo.SelectedIndex = 0;
         }
 
-        private void ToggleAudio(object sender, EventArgs e)
+        private async void ToggleAudio(object sender, EventArgs e)
         {
             try
             {
+                if (audioStarting) { calibrationCancellation.Cancel(); return; }
                 if (engine.IsRunning) { engine.Stop(); session.Text = "Sessão encerrada · WAV salvo ao parar"; }
-                else { tune.Checked = true; monitor.Checked = true; StartAudio(); }
+                else { tune.Checked = true; monitor.Checked = true; await StartAudioAsync(); }
             }
-            catch (Exception ex) { ShowError(ex.Message); }
-            RefreshRunningState();
+            catch (Exception ex) { if (!IsDisposed) ShowError(ex.Message); }
+            if (!IsDisposed) RefreshRunningState();
         }
 
-        private void StartAudio()
-        {
-            if (inputs.SelectedItem == null || outputs.SelectedItem == null) throw new InvalidOperationException("Selecione um microfone e uma saída de áudio disponíveis.");
-            engine.Monitoring = monitor.Checked;
-            PublishSettings();
-            int requested = bufferOptions[latency.SelectedIndex];
-            engine.Start(((AudioDevice)inputs.SelectedItem).Id, ((AudioDevice)outputs.SelectedItem).Id, requested, driver.SelectedIndex == 1, channel.SelectedIndex);
-            info.Text = engine.StartupNotice ?? "Áudio ativo. Monitoração é independente da gravação; o retorno usa somente a cadeia processada.";
-        }
-
-        private void ToggleRecording(object sender, EventArgs e)
+        private async void ToggleRecording(object sender, EventArgs e)
         {
             try
             {
-                if (engine.IsRecording) { engine.StopRecording(); session.Text = "Original e processado salvos"; info.Text = engine.LastRecording; }
-                else { if (!engine.IsRunning) StartAudio(); engine.StartRecording(recordingFolder); session.Text = "● Gravando original + processado"; }
+                if (audioStarting) return;
+                if (engine.IsRecording) { engine.StopRecording(); session.Text = "Original e processado salvos"; info.Text = "Tomada salva em " + engine.RecordingFolder; }
+                else { if (!engine.IsRunning && !await StartAudioAsync()) return; engine.StartRecording(recordingFolder); session.Text = "● Gravando original + processado"; }
             }
-            catch (Exception ex) { ShowError("Gravação: " + ex.Message); }
-            RefreshRunningState();
+            catch (Exception ex) { if (!IsDisposed) ShowError("Gravação: " + ex.Message); }
+            if (!IsDisposed) RefreshRunningState();
         }
 
         private void RefreshRunningState()
         {
             bool active = engine.IsRunning;
-            inputs.Enabled = outputs.Enabled = driver.Enabled = latency.Enabled = channel.Enabled = !active;
-            connect.Text = active ? "Encerrar áudio" : "Cantar com afinação";
+            inputs.Enabled = outputs.Enabled = driver.Enabled = latency.Enabled = channel.Enabled = !active && !audioStarting;
+            record.Enabled = !audioStarting;
+            connect.Text = audioStarting ? "Cancelar teste" : active ? "Encerrar áudio" : "Cantar com afinação";
             connect.AccessibleName = connect.Text;
             ((StudioButton)connect).Primary = !active; connect.Invalidate();
             record.Text = engine.IsRecording ? "■  Parar gravação" : "●  Gravar";
             record.AccessibleName = record.Text;
-            status.Text = active ? "●  ÁUDIO ATIVO · WASAPI" : "●  ÁUDIO DESATIVADO";
+            status.Text = audioStarting ? "TESTANDO DISPOSITIVOS" : active ? "●  ÁUDIO ATIVO · WASAPI" : "●  ÁUDIO DESATIVADO";
             status.ForeColor = active ? Mint : Muted;
+            RefreshRecordingLocation();
         }
 
         private void SettingsChanged(object sender, EventArgs e) { if (!updating) PublishSettings(); }
@@ -301,6 +325,8 @@ namespace Sonora
             health.Text = active ? string.Format(CultureInfo.InvariantCulture, "{0} Hz · captura {1:0.#} ms · saída solicitada {2:0.#} ms · fila {3:0.#} ms · CPU/bloco {4:0.#} ms · falhas {5}", engine.SampleRate, engine.CaptureBufferMs, engine.PlaybackBufferMs, 1000.0 * engine.QueueSamples / engine.SampleRate, engine.ProcessingMs, engine.Dropouts) : "Limitador ativo · WAV de 24 bits · monitoração independente da gravação";
             if (active) health.Text = string.Format("{0} · saída {1:0.#} ms · captura {2:0.#} ms · fila {3:0.#} ms · interrupções {4}", engine.OutputExclusive ? "Exclusivo" : "Compartilhado", engine.NegotiatedPlaybackBufferMs, engine.CaptureBufferMs, engine.QueueSamples * 1000.0 / engine.SampleRate, engine.Dropouts); if (active && dsp != null && dsp.LatencySamples > 0) health.Text += " · afinação +" + (1000.0 * dsp.LatencySamples / engine.SampleRate).ToString("0") + " ms";
             if (connect.Text == "Encerrar áudio" && !active) RefreshRunningState();
+            CheckAutomaticStability();
+            RefreshRecordingLocation();
         }
 
         private static string NoteName(int midi)
@@ -312,7 +338,15 @@ namespace Sonora
         private void OnAudioError(string message)
         {
             if (IsDisposed || !IsHandleCreated) return;
-            BeginInvoke((Action)delegate { engine.Stop(); info.Text = message; info.ForeColor = Color.FromArgb(255, 154, 154); session.Text = "Áudio interrompido · confira dispositivos e buffer"; RefreshRunningState(); });
+            long failedSession = engine.SessionId;
+            BeginInvoke((Action)delegate
+            {
+                if (IsDisposed || engine.SessionId != failedSession) return;
+                info.Text = message;
+                info.ForeColor = Color.FromArgb(255, 154, 154);
+                session.Text = engine.IsRunning ? "Confira o aviso da sessão" : "Áudio interrompido · confira dispositivos e buffer";
+                RefreshRunningState();
+            });
         }
 
         private void ShowError(string message)
@@ -323,6 +357,7 @@ namespace Sonora
 
         private void OnClosing(object sender, FormClosingEventArgs e)
         {
+            if (audioStarting) { closeAfterCalibration = true; calibrationCancellation.Cancel(); e.Cancel = true; return; }
             timer.Stop(); engine.Dispose(); timer.Dispose();
         }
 

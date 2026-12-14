@@ -8,7 +8,7 @@ namespace Sonora
     {
         private readonly List<Control> pages = new List<Control>();
         private readonly List<StudioButton> navigation = new List<StudioButton>();
-        private readonly int[] bufferOptions = { 3, 5, 10, 20, 40 };
+        private readonly int[] bufferOptions = { 0, 3, 5, 10, 20, 40, 80 };
 
         private void BuildLayout()
         {
