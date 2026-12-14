@@ -36,6 +36,11 @@ namespace Sonora
         int inputChannel;
         volatile bool stopping;
         int failureScheduled;
+        long sessionId;
+        public long SessionId { get { return Interlocked.Read(ref sessionId); } }
+        long capturePackets, capturedFrames;
+        public long CapturePackets { get { return Interlocked.Read(ref capturePackets); } }
+        public long CapturedFrames { get { return Interlocked.Read(ref capturedFrames); } }
         public event Action<string> Error;
         public bool IsRunning { get; private set; }
         public bool Monitoring { get; set; }
@@ -90,13 +95,16 @@ namespace Sonora
             lock (lifecycleLock)
             {
             if (IsRunning) return;
+            Interlocked.Increment(ref sessionId);
             stopping = false;
             failureScheduled = 0;
+            Interlocked.Exchange(ref capturePackets, 0);
+            Interlocked.Exchange(ref capturedFrames, 0);
             StartupNotice = null;
             NegotiatedPlaybackBufferMs = CaptureAllocatedBufferMs = OutputStreamLatencyMs = -1;
             try
             {
-                RequestedLatencyMs = Math.Max(3, Math.Min(100, requestedLatencyMs));
+                RequestedLatencyMs = Math.Max(1, Math.Min(100, requestedLatencyMs));
                 enumerator = new MMDeviceEnumerator();
                 inputDevice = enumerator.GetDevice(inputId);
                 outputDevice = enumerator.GetDevice(outputId);
@@ -193,9 +201,19 @@ namespace Sonora
         void FailStream(string message)
         {
             if (Interlocked.CompareExchange(ref failureScheduled, 1, 0) != 0) return;
+            long failedSession = SessionId;
             stopping = true;
             // WASAPI Dispose joins its worker. Never call it from that worker's audio callback.
-            ThreadPool.QueueUserWorkItem(delegate { Stop(); ReportError(message); });
+            ThreadPool.QueueUserWorkItem(delegate { StopFailedSession(failedSession, message); });
+        }
+        internal void StopFailedSession(long failedSession, string message)
+        {
+            lock (lifecycleLock)
+            {
+                if (SessionId != failedSession) return;
+                Stop();
+                ReportError(message);
+            }
         }
         void ReportError(string message)
         {
@@ -222,6 +240,8 @@ namespace Sonora
                     appliedSettings = snapshot;
                 }
                 Processor.Process(input, processed, frames);
+                Interlocked.Increment(ref capturePackets);
+                Interlocked.Add(ref capturedFrames, frames);
                 ProcessingMs = clock.Elapsed.TotalMilliseconds;
                 lock (recordingLock)
                 {
@@ -323,7 +343,7 @@ namespace Sonora
             sampleRate = rate;
             ring = new float[rate * 2];
             smoothing = (float)(1 - Math.Exp(-1.0 / (rate * 0.003)));
-            SetPlaybackBufferFrames(rate * Math.Max(3, latencyMs) / 1000);
+            SetPlaybackBufferFrames(rate * Math.Max(1, latencyMs) / 1000);
             WaveFormat = WaveFormat.CreateIeeeFloatWaveFormat(rate, 1);
         }
         public void SetPlaybackBufferFrames(int frames)

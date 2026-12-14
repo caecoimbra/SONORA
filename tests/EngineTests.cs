@@ -147,6 +147,21 @@ internal static class EngineTests
             Check(BitConverter.ToUInt32(data, 4) == 40, "RIFF size excludes padding");
             Check(BitConverter.ToUInt32(data, 40) == 3, "padding counted as sample data");
         });
+        Test("A delayed failure cannot stop a newer audio session", delegate {
+            using (var engine = new AudioEngine())
+            {
+                var flags = System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic;
+                // Simulate an already restarted session without opening hardware.
+                typeof(AudioEngine).GetField("sessionId", flags).SetValue(engine, 2L);
+                typeof(AudioEngine).GetProperty("IsRunning").GetSetMethod(true).Invoke(engine, new object[] { true });
+                int errors = 0;
+                engine.Error += message => errors++;
+                engine.StopFailedSession(1, "old failure");
+                Check(engine.IsRunning && errors == 0, "old error stopped the new stream");
+                engine.StopFailedSession(2, "current failure");
+                Check(!engine.IsRunning && errors == 1, "current error was not handled");
+            }
+        });
         Console.WriteLine("Engine tests: " + passed + " passed, " + failed + " failed");
         return failed == 0 ? 0 : 1;
     }

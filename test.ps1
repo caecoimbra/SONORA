@@ -16,3 +16,9 @@ if ($LASTEXITCODE -ne 0) { throw 'Falha nos testes DSP.' }
 if ($LASTEXITCODE -ne 0) { throw 'Falha ao compilar testes engine.' }
 & ./test-results/EngineTests.exe
 if ($LASTEXITCODE -ne 0) { throw 'Falha nos testes engine.' }
+$calibration = Join-Path $PSScriptRoot 'src/BufferCalibration.cs'
+$calibrationTests = Join-Path $PSScriptRoot 'tests/CalibrationTests.cs'
+& $compiler /nologo /target:exe /optimize+ /codepage:65001 /reference:System.Core.dll "/reference:$library" /out:test-results/CalibrationTests.exe $dsp $engine $calibration $calibrationTests
+if ($LASTEXITCODE -ne 0) { throw 'Falha ao compilar testes de calibração.' }
+& ./test-results/CalibrationTests.exe
+if ($LASTEXITCODE -ne 0) { throw 'Falha nos testes de calibração.' }
